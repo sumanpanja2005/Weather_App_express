@@ -1,7 +1,14 @@
 const express = require("express");
 const cors = require("cors");
 const path = require("path");
-const sqlite3 = require("sqlite3").verbose();
+let sqlite3;
+try {
+  sqlite3 = require("sqlite3").verbose();
+} catch (_) {
+  console.warn(
+    "SQLite3 not available. Falling back to in-memory history store."
+  );
+}
 const WeatherService = require("./weatherService");
 require("dotenv").config({ path: "./config.env" });
 
@@ -14,20 +21,26 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, "public")));
 
-// Database setup
-const db = new sqlite3.Database(process.env.DB_PATH || "./weather.db");
+// Database setup (optional)
+let db = null;
+let memoryHistory = [];
+if (sqlite3) {
+  db = new sqlite3.Database(process.env.DB_PATH || "./weather.db");
+}
 
 // Initialize database tables
-db.serialize(() => {
-  db.run(`CREATE TABLE IF NOT EXISTS search_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    city TEXT NOT NULL,
-    country TEXT,
-    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-    temperature REAL,
-    weather_condition TEXT
-  )`);
-});
+if (db) {
+  db.serialize(() => {
+    db.run(`CREATE TABLE IF NOT EXISTS search_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      city TEXT NOT NULL,
+      country TEXT,
+      timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+      temperature REAL,
+      weather_condition TEXT
+    )`);
+  });
+}
 
 // Initialize weather service
 const weatherService = new WeatherService();
@@ -70,16 +83,29 @@ async function resolveCityToCoords(cityName) {
 // Helper function to save search history
 function saveSearchHistory(weatherData) {
   const { city, country, temperature, weather_condition } = weatherData;
-  db.run(
-    `INSERT INTO search_history (city, country, temperature, weather_condition) 
-     VALUES (?, ?, ?, ?)`,
-    [city, country, temperature, weather_condition],
-    (err) => {
-      if (err) {
-        console.error("Error saving search history:", err);
+  if (db) {
+    db.run(
+      `INSERT INTO search_history (city, country, temperature, weather_condition) 
+       VALUES (?, ?, ?, ?)`,
+      [city, country, temperature, weather_condition],
+      (err) => {
+        if (err) {
+          console.error("Error saving search history:", err);
+        }
       }
-    }
-  );
+    );
+  } else {
+    memoryHistory.unshift({
+      id: Date.now(),
+      city,
+      country,
+      timestamp: new Date().toISOString(),
+      temperature,
+      weather_condition,
+    });
+    // Cap memory history
+    if (memoryHistory.length > 50) memoryHistory.length = 50;
+  }
 }
 
 // Remove Visual Crossing helper; we now standardize on OpenMeteo only
@@ -274,41 +300,45 @@ app.get("/weather/current-location", async (req, res) => {
 
 // Search history route
 app.get("/history", (req, res) => {
-  db.all(
-    `SELECT * FROM search_history 
-     ORDER BY timestamp DESC 
-     LIMIT 20`,
-    (err, rows) => {
-      if (err) {
-        return res.status(500).json({
-          success: false,
-          error: "Failed to fetch search history",
-        });
+  if (db) {
+    db.all(
+      `SELECT * FROM search_history 
+       ORDER BY timestamp DESC 
+       LIMIT 20`,
+      (err, rows) => {
+        if (err) {
+          return res.status(500).json({
+            success: false,
+            error: "Failed to fetch search history",
+          });
+        }
+        res.json({ success: true, data: rows });
       }
-
-      res.json({
-        success: true,
-        data: rows,
-      });
-    }
-  );
+    );
+  } else {
+    res.json({ success: true, data: memoryHistory.slice(0, 20) });
+  }
 });
 
 // Clear history route
 app.delete("/history", (req, res) => {
-  db.run("DELETE FROM search_history", (err) => {
-    if (err) {
-      return res.status(500).json({
-        success: false,
-        error: "Failed to clear search history",
+  if (db) {
+    db.run("DELETE FROM search_history", (err) => {
+      if (err) {
+        return res.status(500).json({
+          success: false,
+          error: "Failed to clear search history",
+        });
+      }
+      res.json({
+        success: true,
+        message: "Search history cleared successfully",
       });
-    }
-
-    res.json({
-      success: true,
-      message: "Search history cleared successfully",
     });
-  });
+  } else {
+    memoryHistory = [];
+    res.json({ success: true, message: "Search history cleared successfully" });
+  }
 });
 
 // Serve the main page
@@ -381,12 +411,16 @@ app.listen(PORT, () => {
 // Graceful shutdown
 process.on("SIGINT", () => {
   console.log("\n🛑 Shutting down Weather App...");
-  db.close((err) => {
-    if (err) {
-      console.error("Error closing database:", err);
-    } else {
-      console.log("✅ Database connection closed.");
-    }
+  if (db) {
+    db.close((err) => {
+      if (err) {
+        console.error("Error closing database:", err);
+      } else {
+        console.log("✅ Database connection closed.");
+      }
+      process.exit(0);
+    });
+  } else {
     process.exit(0);
-  });
+  }
 });

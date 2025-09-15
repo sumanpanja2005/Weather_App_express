@@ -191,6 +191,11 @@ PORT=3000
 DB_PATH=./weather.db
 ```
 
+### Database
+
+- SQLite is optional. If `sqlite3` is unavailable on the host, the app falls back to an in-memory history store.
+- To enable SQLite on compatible hosts, install native binaries and set `DB_PATH`.
+
 ### Production Deployment
 
 1. Set up your production environment variables
